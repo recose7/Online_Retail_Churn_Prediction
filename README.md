@@ -17,7 +17,8 @@ Predicts **churn risk** and **90-day future spend (LTV)** for online retail cust
 ├── best_ltv_pipeline.joblib                       # Exported LTV regressor (log-target wrapped)
 ├── Online_retail_dataset_project_v2_final.ipynb    # Full modeling notebook
 ├── Customer_Churn_LTV_Project_Report.md            # Project report (methodology + results)
-├── .gitignore
+├── output.png
+├── input.png
 └── README.md
 ```
 
