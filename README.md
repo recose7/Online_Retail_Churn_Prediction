@@ -4,7 +4,8 @@ Predicts **churn risk** and **90-day future spend (LTV)** for online retail cust
 
 ## 🔗 Live Demo / Screenshot
 
-![App screenshot placeholder — replace with your deployed Streamlit URL]
+![Customer input sliders](/input.png)
+![Churn & LTV prediction output](/output.png)
 
 ## 📁 Repository Structure
 
