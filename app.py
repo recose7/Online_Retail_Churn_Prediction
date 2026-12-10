@@ -1,115 +1,256 @@
-import streamlit as st
+"""
+Customer Churn and LTV Predictor (Streamlit app)
+
+Loads the two models exported from the notebook:
+    best_clf_pipeline.joblib   -> chance the customer will NOT buy in the next 90 days (churn)
+    best_reg_pipeline.joblib   -> expected spend in the next 90 days (LTV), predicted on a log scale
+Optional: app_config.json (saved by the extra notebook cell) with the LTV cap and training ranges.
+
+Run locally:  streamlit run app.py
+"""
+
+import json
+import os
+
+import joblib
 import numpy as np
 import pandas as pd
-import joblib
+import streamlit as st
+
+st.set_page_config(page_title="Churn and LTV Predictor", page_icon="🛒", layout="wide")
+
+# The 8 columns the models were trained on, in the same order as the notebook
+FEATURES = ["Recency", "Frequency", "Monetary", "CancelledOrders",
+            "mean_gap", "std_gap", "one_time_ordered", "Recency/mean_gap"]
 
 
-# ---------------------------------------------------------------------------
-# Must match the class used when the regression pipeline was exported in the
-# notebook (joblib needs this exact class name/definition available to
-# unpickle the model, since it was defined in __main__ there too).
-# ---------------------------------------------------------------------------
-class LogTargetRegressor:
-    """
-    Wraps a pipeline trained on log1p(Future_LTV) so .predict() returns
-    real currency values directly (expm1 applied internally).
-    """
-    def __init__(self, pipeline):
-        self.pipeline = pipeline
-
-    def predict(self, X):
-        pred_log = self.pipeline.predict(X)
-        pred = np.expm1(pred_log)
-        return np.clip(pred, 0, None)
-
-
-st.set_page_config(page_title="Customer Churn & LTV Predictor", page_icon="📊", layout="centered")
-
-
+# ---------------------------------------------------------------- loading
 @st.cache_resource
 def load_models():
-    churn_model = joblib.load("best_churn_pipeline.joblib")
-    ltv_model = joblib.load("best_ltv_pipeline.joblib")
-    return churn_model, ltv_model
+    clf = joblib.load("best_clf_pipeline.joblib")
+    reg = joblib.load("best_reg_pipeline.joblib")
+    return clf, reg
 
 
-st.title("📊 Customer Churn & Lifetime Value Predictor")
-st.caption("Move the sliders to describe a customer's past purchase behavior. "
-           "Predictions update live as you adjust them.")
+@st.cache_data
+def load_config():
+    if os.path.exists("app_config.json"):
+        with open("app_config.json") as f:
+            return json.load(f)
+    return {}
 
-try:
-    churn_model, ltv_model = load_models()
-except FileNotFoundError:
-    st.error(
-        "Couldn't find `best_churn_pipeline.joblib` and/or `best_ltv_pipeline.joblib`. "
-        "Place both files in the same folder as this app before running."
-    )
+
+if not (os.path.exists("best_clf_pipeline.joblib") and os.path.exists("best_reg_pipeline.joblib")):
+    st.error("Model files not found. Put best_clf_pipeline.joblib and best_reg_pipeline.joblib "
+             "(exported by the notebook) in the same folder as app.py.")
     st.stop()
 
-st.divider()
+clf_model, reg_model = load_models()
+config = load_config()
+LOG_CAP = config.get("log_cap")          # highest value the LTV model saw in training (log scale), may be None
+P99 = config.get("feature_p99", {})      # 99% of training customers are below these values
 
-# ---------------------------------------------------------------------------
-# Manual input via sliders (matches the 3 features the v2 models were
-# trained on: Recency, Frequency, Monetary -- CancelledOrders was dropped)
-# ---------------------------------------------------------------------------
-st.subheader("Customer Profile")
 
-recency = st.slider(
-    "Recency — days since last purchase",
-    min_value=0, max_value=365, value=30, step=1,
-    help="Lower = purchased more recently"
-)
+# ---------------------------------------------------------------- helper functions
+def make_features(recency, frequency, monetary, cancelled, mean_gap, std_gap):
+    """Build the 8 model columns. Each input can be one number or an array (used by the what-if chart)."""
+    n = max(np.size(v) for v in [recency, frequency, monetary, cancelled, mean_gap, std_gap])
+    df = pd.DataFrame({
+        "Recency": np.broadcast_to(recency, n),
+        "Frequency": np.broadcast_to(frequency, n),
+        "Monetary": np.broadcast_to(monetary, n),
+        "CancelledOrders": np.broadcast_to(cancelled, n),
+        "mean_gap": np.broadcast_to(mean_gap, n),
+        "std_gap": np.broadcast_to(std_gap, n),
+    }).astype(float)
 
-frequency = st.slider(
-    "Frequency — number of past orders",
-    min_value=1, max_value=100, value=5, step=1,
-    help="Total number of unique orders placed historically"
-)
+    # same two derived columns as the notebook
+    df["one_time_ordered"] = np.where(df["mean_gap"] == 0, 1, 0)
+    safe_gap = np.where(df["mean_gap"] > 0, df["mean_gap"], 1)
+    df["Recency/mean_gap"] = np.where(df["mean_gap"] > 0, df["Recency"] / safe_gap, 0)
+    return df[FEATURES]
 
-monetary = st.slider(
-    "Monetary — total historical spend",
-    min_value=0, max_value=50000, value=1000, step=50,
-    help="Total amount spent across all past orders"
-)
 
-input_df = pd.DataFrame({
-    "Recency": [recency],
-    "Frequency": [frequency],
-    "Monetary": [monetary],
-})
+def predict(df):
+    """Return churn probability and expected 90-day spend for every row of df."""
+    churn_prob = clf_model.predict_proba(df)[:, 1]
 
-st.divider()
+    log_spend = reg_model.predict(df)              # the LTV model works on a log scale
+    upper = LOG_CAP if LOG_CAP is not None else None
+    log_spend = np.clip(log_spend, 0, upper)       # never below 0 (and never above the training cap)
+    spend = np.expm1(log_spend)                    # back to real money
+    return churn_prob, spend
 
-# ---------------------------------------------------------------------------
-# Predictions -- churn risk and predicted LTV shown side by side
-# ---------------------------------------------------------------------------
-churn_proba = churn_model.predict_proba(input_df)[0, 1]
-predicted_ltv = ltv_model.predict(input_df)[0]
 
-if churn_proba >= 0.66:
-    risk_label, risk_color = "High Risk", "🔴"
-elif churn_proba >= 0.33:
-    risk_label, risk_color = "Medium Risk", "🟠"
+# ---------------------------------------------------------------- example customers (presets)
+PRESETS = {
+    "Custom (set your own)": None,
+    "Loyal regular": dict(rec=20, freq=12, mon=3500, canc=1, gap=25, sd=12),
+    "Fading customer": dict(rec=150, freq=6, mon=1200, canc=0, gap=30, sd=15),
+    "One-time buyer": dict(rec=120, freq=1, mon=250, canc=0, gap=0, sd=0),
+    "Big spender": dict(rec=30, freq=20, mon=9000, canc=2, gap=15, sd=8),
+}
+
+# starting values for the widgets
+for key, value in dict(rec=60, freq=5, mon=1000, canc=0, gap=30, sd=10, preset="Custom (set your own)").items():
+    st.session_state.setdefault(key, value)
+
+
+def apply_preset():
+    values = PRESETS[st.session_state["preset"]]
+    if values:
+        for key, value in values.items():
+            st.session_state[key] = value
+
+
+# ---------------------------------------------------------------- sidebar: the parameters you can tweak
+st.sidebar.header("Customer profile")
+st.sidebar.selectbox("Start from an example", list(PRESETS.keys()), key="preset", on_change=apply_preset)
+
+recency = st.sidebar.slider("Recency: days since last purchase", 0, 290, key="rec",
+                            help="Measured at the cutoff date. Longer gap = usually more likely to churn.")
+frequency = st.sidebar.slider("Frequency: number of orders so far", 1, 50, key="freq")
+monetary = st.sidebar.number_input("Monetary: total spent so far (currency units)", min_value=0, max_value=300000,
+                                   step=50, key="mon")
+cancelled = st.sidebar.slider("Cancelled orders so far", 0, 20, key="canc")
+
+if frequency == 1:
+    # a customer with one order has no gaps between orders
+    mean_gap, std_gap = 0.0, 0.0
+    st.sidebar.info("Only one order, so the gap between orders is 0.")
 else:
-    risk_label, risk_color = "Low Risk", "🟢"
+    mean_gap = st.sidebar.slider("Average days between orders", 0, 180, key="gap",
+                                 help="0 means all orders were on the same day.")
+    std_gap = st.sidebar.slider("Spread of days between orders", 0, 120, key="sd",
+                                help="Small = very regular buyer. Large = irregular buyer.")
 
-col1, col2 = st.columns(2)
+st.sidebar.header("Decision rule")
+threshold = st.sidebar.slider("Call a customer 'likely to churn' above", 0.10, 0.90, 0.50, 0.05,
+                              help="Lower = catch more churners but raise more false alarms.")
 
-with col1:
-    st.metric(
-        label="Churn Risk",
-        value=f"{churn_proba * 100:.1f}%",
-        delta=f"{risk_color} {risk_label}",
-        delta_color="off",
-    )
-    st.progress(min(max(churn_proba, 0.0), 1.0))
+# ---------------------------------------------------------------- main page
+st.title("🛒 Customer Churn and Lifetime Value Predictor")
+st.caption("Predicts what a retail customer will do in the next 90 days, from their past behaviour.")
 
-with col2:
-    st.metric(
-        label="Predicted Future LTV (next 90 days)",
-        value=f"₹{predicted_ltv:,.2f}",
-    )
+tab_predict, tab_how, tab_perf = st.tabs(["Prediction", "How it works", "Model performance"])
 
-st.divider()
-with st.expander("Raw model input"):
-    st.dataframe(input_df, use_container_width=True)
+# ---------------- tab 1: prediction
+with tab_predict:
+    row = make_features(recency, frequency, monetary, cancelled, mean_gap, std_gap)
+    churn_prob, spend = predict(row)
+    churn_prob, spend = float(churn_prob[0]), float(spend[0])
+
+    col1, col2 = st.columns(2)
+    with col1:
+        st.subheader("Churn risk")
+        st.metric("Chance of no purchase in the next 90 days", f"{churn_prob:.0%}")
+        st.progress(min(max(churn_prob, 0.0), 1.0))
+        if churn_prob >= threshold:
+            st.error(f"Likely to churn (above your {threshold:.0%} rule)")
+        else:
+            st.success(f"Likely to stay (below your {threshold:.0%} rule)")
+        base_rate = config.get("train_churn_rate", 0.43)
+        st.caption(f"For reference, about {base_rate:.0%} of customers in the data churned.")
+
+    with col2:
+        st.subheader("Expected spend (LTV)")
+        st.metric("Expected spend in the next 90 days", f"{spend:,.0f}")
+        st.caption("Currency units of the original data (British pounds). On the test set the typical error was "
+                   "about 160, and very large customers are underestimated.")
+
+    # warn when the inputs are far outside what the model has seen
+    outside = []
+    for name, value in [("Monetary", monetary), ("Frequency", frequency), ("Recency", recency),
+                        ("CancelledOrders", cancelled)]:
+        if name in P99 and value > P99[name]:
+            outside.append(f"{name} = {value:,.0f} (99% of training customers are below {P99[name]:,.0f})")
+    if outside:
+        st.warning("These inputs are higher than almost all training customers, so treat the result with extra "
+                   "caution: " + "; ".join(outside))
+
+    # ---------- what-if chart
+    st.divider()
+    st.subheader("What if one thing changes?")
+    st.write("Keep the customer above and move just one input to see how the predictions react.")
+    sweep_options = {
+        "Recency (days since last purchase)": ("Recency", np.arange(0, 291, 5)),
+        "Frequency (orders)": ("Frequency", np.arange(1, 41)),
+        "Monetary (total spent)": ("Monetary", np.arange(0, 10001, 200)),
+        "Cancelled orders": ("CancelledOrders", np.arange(0, 11)),
+    }
+    if frequency > 1:
+        sweep_options["Average days between orders"] = ("mean_gap", np.arange(0, 181, 5))
+    choice = st.selectbox("Change this input", list(sweep_options.keys()))
+    column, values = sweep_options[choice]
+
+    inputs = dict(Recency=recency, Frequency=frequency, Monetary=monetary,
+                  CancelledOrders=cancelled, mean_gap=mean_gap, std_gap=std_gap)
+    inputs[column] = values
+    sweep_df = make_features(inputs["Recency"], inputs["Frequency"], inputs["Monetary"],
+                             inputs["CancelledOrders"], inputs["mean_gap"], inputs["std_gap"])
+    sweep_churn, sweep_spend = predict(sweep_df)
+
+    c1, c2 = st.columns(2)
+    c1.write("Churn probability")
+    c1.line_chart(pd.DataFrame({"Churn probability": sweep_churn}, index=values))
+    c2.write("Expected spend, next 90 days")
+    c2.line_chart(pd.DataFrame({"Expected spend": sweep_spend}, index=values))
+
+# ---------------- tab 2: how it works
+with tab_how:
+    st.markdown("""
+### The idea
+Using a retailer's purchase history up to a **cutoff date**, the models predict two things about the **next 90 days**:
+
+1. **Churn**: will the customer make *no purchase at all*? (yes/no probability)
+2. **LTV**: how much will they spend? (an amount)
+
+Both models were trained on one UK online retailer's data (December 2010 to December 2011). The cutoff was 10 September 2011,
+so features come only from before it and the answers only from after it. This avoids "peeking at the future".
+
+### What each input means
+| Input | Meaning |
+|---|---|
+| Recency | Days between the customer's last purchase and the cutoff date |
+| Frequency | Number of separate orders (invoices) |
+| Monetary | Total money spent |
+| Cancelled orders | Orders the customer cancelled or returned |
+| Average days between orders | How often they come back |
+| Spread of days between orders | How regular that rhythm is (small = regular) |
+
+Two more columns are worked out automatically: whether the customer only ever bought on one day, and
+*Recency divided by average gap* (how overdue they are compared with their own rhythm).
+
+### Models used
+- **Churn:** the best of four tuned models, picked by cross-validation (the final pick was XGBoost).
+- **LTV:** the best of four tuned models, picked by cross-validation (the final pick was Random Forest), trained on
+  the log of spend, with the very largest spenders capped so a few giant customers do not dominate.
+    """)
+
+# ---------------- tab 3: model performance
+with tab_perf:
+    st.markdown("### Churn classification (674 held-out customers)")
+    st.dataframe(pd.DataFrame({
+        "Model": ["Logistic Regression (simple baseline)", "Logistic Regression (tuned)", "Random Forest", "SVM", "XGBoost (chosen)"],
+        "ROC-AUC": [0.7137, 0.7201, 0.7207, 0.7198, 0.7265],
+    }), hide_index=True)
+    st.write("ROC-AUC of 0.5 means guessing and 1.0 means perfect. All models score about 0.72, only slightly above the "
+             "simple baseline, and with 674 test customers the differences between them are within noise.")
+
+    st.markdown("### LTV regression (same 674 customers)")
+    st.dataframe(pd.DataFrame({
+        "Model": ["Always guess the average (baseline)", "Random Forest (chosen)"],
+        "Average error (MAE)": [1028, 657],
+        "Typical error (median)": [865, 159],
+        "Ranking quality (Spearman)": ["n/a", "0.50"],
+    }), hide_index=True)
+    st.write("The model beats the baseline most clearly on **typical** customers. A few very large customers account for about "
+             "95% of the squared error, so plain R-squared is low (about 0.05) and should not be read as the whole story.")
+
+    st.markdown("### Limits to keep in mind")
+    st.markdown("""
+- One retailer, about 13 months, about 3,370 customers: results may not carry over to other businesses.
+- 'Churn' here means *no purchase in 90 days*, which is noisy for shops where people buy occasionally.
+- The last 90 days of the data include the Christmas peak, so the future window is unusually busy.
+- This is a portfolio demo, not a tool for real business decisions.
+    """)

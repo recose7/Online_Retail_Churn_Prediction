@@ -1,0 +1,17 @@
+{
+  "log_cap": 9.157652842937162,
+  "feature_p99": {
+    "Recency": 282.0,
+    "Frequency": 23.0,
+    "Monetary": 14214.1,
+    "CancelledOrders": 7.0,
+    "mean_gap": 208.05,
+    "std_gap": 68.51,
+    "one_time_ordered": 1.0,
+    "Recency/mean_gap": 15.45
+  },
+  "train_churn_rate": 0.42989614243323443,
+  "best_clf": "XGBoost",
+  "best_reg": "Random Forest",
+  "python_version": "3.11.5"
+}
